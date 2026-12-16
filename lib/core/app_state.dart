@@ -36,6 +36,24 @@ class AppState extends ChangeNotifier {
   final List<FreezeRequest> freezeRequests = [];
   final List<Promo> promos = [];
   final List<LogEntry> logs = [];
+  // Member dari server (GET /admin/members). Selama terisi, daftar member admin
+  // hanya memakai ini; data contoh lokal tetap ada untuk layar yang belum tersambung.
+  final Map<String, MemberStatus> _serverStatus = {};
+  final Map<String, DateTime> _serverLastVisit = {};
+  final Map<String, int> _serverMonthVisits = {};
+  final Map<String, String> _planServerIds = {}; // kode paket -> id di server
+  bool _promosLoaded = false;
+  bool _announcementsLoaded = false;
+  // Ringkasan dari server untuk dashboard dan laporan (GET /admin/dashboard, /admin/reports).
+  Map<String, dynamic>? _dash;
+  final Map<String, int> _srvVisitsByMonth = {};
+  final Map<String, int> _srvRevenueByMonth = {};
+  final Map<String, List<int>> _srvWeekly = {};
+  List<({AppUser user, int days})>? _srvInactive;
+  List<Txn>? _serverTxns;
+  static const _notLoaded = 'Data belum dimuat dari server. Buka ulang layar ini.';
+  String? membersError;
+  String? detailError;
   int _trxSeq = 2000;
   int _freezeRequestSeq = 0;
   int _scanCursor = 0;
@@ -228,6 +246,7 @@ class AppState extends ChangeNotifier {
       final res = await api.get('/me');
       currentUser = _userFromApi(res['user'] as Map<String, dynamic>);
       notifyListeners();
+      unawaited(loadAdminMembers());
     } on ApiException catch (e) {
       // Token ditolak/akun diblokir -> hapus. Server mati -> token dibiarkan.
       if (e.isUnauthorized || e.status == 403) await api.setToken(null);
@@ -304,12 +323,25 @@ class AppState extends ChangeNotifier {
     currentUser = _userFromApi(user);
     pending = null;
     notifyListeners();
+    unawaited(loadAdminMembers());
     return null;
   }
 
   void logout() {
     // Permintaan keluar ke server berjalan di latar; layar langsung kembali.
     unawaited(api.logout());
+    _users.removeWhere((u) => _serverStatus.containsKey(u.id));
+    _serverStatus.clear();
+    _serverLastVisit.clear();
+    _serverMonthVisits.clear();
+    _dash = null;
+    _srvVisitsByMonth.clear();
+    _srvRevenueByMonth.clear();
+    _srvWeekly.clear();
+    _srvInactive = null;
+    _serverTxns = null;
+    membersError = null;
+    detailError = null;
     currentUser = null;
     pending = null;
     notifyListeners();
@@ -1071,9 +1103,146 @@ class AppState extends ChangeNotifier {
     ]);
   }
 
+  /// API: GET /admin/members. Mengisi daftar member admin dari server.
+  /// shortcut: maksimal 200 member (batas server), pencarian/filter dilakukan lokal; pakai paging kalau member > 200.
+  Future<void> loadAdminMembers() async {
+    if (!isAdmin) return;
+    try {
+      final res = await api.get('/admin/members?limit=200');
+      final items = (res['items'] as List).cast<Map<String, dynamic>>();
+      final ids = _serverStatus.keys.toSet();
+      _users.removeWhere((u) => ids.contains(u.id));
+      _serverStatus.clear();
+      _serverLastVisit.clear();
+      for (final j in items) {
+        final u = _userFromApi({...j, 'role': 'member'});
+        _users.add(u);
+        _serverStatus[u.id] = MemberStatus.values.firstWhere(
+          (e) => e.name == j['status'],
+          orElse: () => MemberStatus.none,
+        );
+        final last = DateTime.tryParse('${j['last_visit_at'] ?? ''}');
+        if (last != null) _serverLastVisit[u.id] = last.toLocal();
+      }
+      membersError = null;
+      await loadBlocks();
+      await loadFreezeRequests();
+      await loadPlans();
+      await loadPromos();
+      await loadAnnouncements();
+      await loadDashboard();
+      await loadLogs();
+      await loadTransactions();
+      await loadReport(today());
+    } on ApiException catch (e) {
+      membersError = e.message;
+    } catch (_) {
+      membersError = 'Gagal memuat daftar member';
+    }
+    notifyListeners();
+  }
+
+  /// API: GET /admin/members/{id}. Melengkapi data satu member untuk layar detail.
+  /// shortcut: server hanya mengirim 20 check-in dan 10 transaksi terakhir; naikkan batas di server kalau riwayat lengkap diperlukan.
+  Future<void> loadMemberDetail(String id) async {
+    if (!_serverStatus.containsKey(id)) return; // member contoh lokal tidak ada di server
+    DateTime? d(Object? v) => DateTime.tryParse('${v ?? ''}');
+    int n(Object? v) => (v as num?)?.toInt() ?? 0;
+    try {
+      final res = await api.get('/admin/members/$id');
+      final mj = res['member'] as Map<String, dynamic>;
+      final u = userById(id);
+      if (u != null) {
+        u.birthDate = d(mj['birth_date']);
+        u.joinedAt = d(mj['joined_at']);
+        u.blocked = mj['is_blocked'] == true;
+        u.faceEnrolled = mj['has_face'] == true;
+      }
+      _serverStatus[id] = MemberStatus.values.firstWhere(
+        (e) => e.name == mj['status'],
+        orElse: () => MemberStatus.none,
+      );
+
+      final ms = res['membership'];
+      if (ms is Map<String, dynamic>) {
+        final m = Membership(
+          planName: '${ms['plan_name'] ?? ''}',
+          start: d(ms['starts_on']) ?? today(),
+          end: d(ms['ends_on']) ?? today(),
+          totalDays: n(ms['total_days']),
+        );
+        m.freezeDaysUsed =
+            Membership.maxFreezeDays - n(ms['freeze_days_available']);
+        final f = ms['freeze'];
+        if (f is Map<String, dynamic>) {
+          m.freeze = FreezeRecord(
+            start: d(f['starts_on']) ?? today(),
+            end: d(f['ends_on']) ?? today(),
+            reason: '${f['reason'] ?? ''}',
+            remainingAtStart: n(ms['remaining_days']),
+          );
+        }
+        _memberships[id] = m;
+      } else {
+        _memberships.remove(id);
+      }
+
+      _checkIns[id] = [
+        for (final c in (res['checkins'] as List).cast<Map<String, dynamic>>())
+          CheckIn(
+            d(c['checked_in_at'])?.toLocal() ?? DateTime.now(),
+            area: (c['area'] as String?) ?? 'Lantai Beban',
+            method: (c['method_label'] as String?) ?? 'Check-in wajah',
+          ),
+      ];
+
+      _txns[id] = [
+        for (final t in (res['transactions'] as List).cast<Map<String, dynamic>>())
+          Txn(
+            id: '${t['code']}',
+            planName: '${t['plan_name'] ?? ''}',
+            method: '${t['method'] ?? ''}',
+            amount: n(t['amount']),
+            at: d(t['paid_at'])?.toLocal() ?? DateTime.now(),
+            userId: id,
+            memberName: u?.name ?? '',
+            memberId: u?.memberId ?? '',
+            basePrice: n(t['base_price']),
+            discount: n(t['discount']),
+            promoLabel: t['promo_label'] as String?,
+            periodStart: d(t['period_start']),
+            periodEnd: d(t['period_end']),
+            planDays: n(t['plan_days']),
+          ),
+      ];
+
+      blocks.removeWhere((b) => b.userId == id);
+      final b = res['active_block'];
+      if (b is Map<String, dynamic>) {
+        blocks.add(BlockRecord(
+          userId: id,
+          reason: '${b['reason'] ?? ''}',
+          by: '${b['blocked_by'] ?? '-'}',
+          at: d(b['blocked_at'])?.toLocal() ?? DateTime.now(),
+        ));
+      }
+
+      _serverMonthVisits[id] = n(res['visits_this_month']);
+      detailError = null;
+    } on ApiException catch (e) {
+      detailError = e.message;
+    } catch (_) {
+      detailError = 'Gagal memuat detail member';
+    }
+    notifyListeners();
+  }
+
   // ------------------------------------------------------------- lookup
-  List<AppUser> get members =>
-      _users.where((u) => u.role == Role.member).toList();
+  List<AppUser> get members => _users
+      .where((u) =>
+          u.role == Role.member &&
+          (_serverStatus.isEmpty || _serverStatus.containsKey(u.id)))
+      .toList();
 
   AppUser? userById(String id) {
     for (final u in _users) {
@@ -1091,21 +1260,34 @@ class AppState extends ChangeNotifier {
       List.of(_txns[id] ?? [])..sort((a, b) => b.at.compareTo(a.at));
 
   List<Txn> get allTxns =>
+      _serverTxns ??
       (_txns.values.expand((e) => e).toList())
         ..sort((a, b) => b.at.compareTo(a.at));
 
   Iterable<CheckIn> get _allCheckIns => _checkIns.values.expand((e) => e);
 
   DateTime? lastVisitOf(String id) {
+    if (_serverLastVisit.containsKey(id)) return _serverLastVisit[id];
     final l = checkInsOf(id);
     return l.isEmpty ? null : l.first.at;
   }
 
-  int visitsInMonthOf(String id, DateTime month) => (_checkIns[id] ?? [])
+  int visitsInMonthOf(String id, DateTime month) {
+    final now = DateTime.now();
+    final fromServer = _serverMonthVisits[id];
+    if (fromServer != null && month.year == now.year && month.month == now.month) {
+      return fromServer;
+    }
+    return _localVisitsInMonthOf(id, month);
+  }
+
+  int _localVisitsInMonthOf(String id, DateTime month) => (_checkIns[id] ?? [])
       .where((c) => c.at.year == month.year && c.at.month == month.month)
       .length;
 
   MemberStatus statusOf(AppUser u) {
+    final fromServer = _serverStatus[u.id];
+    if (fromServer != null) return fromServer;
     if (u.blocked) return MemberStatus.blocked;
     final m = _memberships[u.id];
     if (m == null) return MemberStatus.none;
@@ -1149,24 +1331,55 @@ class AppState extends ChangeNotifier {
   }
 
   // ---------------------------------------------------- dashboard/laporan
-  int get activeMemberCount => members.where((u) {
-    final s = statusOf(u);
-    return s == MemberStatus.active || s == MemberStatus.expiring;
-  }).length;
+  int? _dashInt(String k) => (_dash?[k] as num?)?.toInt();
 
-  int get blockedCount => members.where((u) => u.blocked).length;
+  String _ym(DateTime m) => '${m.year}-${m.month.toString().padLeft(2, '0')}';
 
-  int get newMembersToday => members
-      .where((u) => u.joinedAt != null && dateOnly(u.joinedAt!) == today())
-      .length;
+  int get activeMemberCount =>
+      _dashInt('active_members') ??
+      members.where((u) {
+        final s = statusOf(u);
+        return s == MemberStatus.active || s == MemberStatus.expiring;
+      }).length;
 
-  List<AppUser> get expiringMembers =>
-      members.where((u) => statusOf(u) == MemberStatus.expiring).toList();
+  int get blockedCount =>
+      _dashInt('blocked_members') ?? members.where((u) => u.blocked).length;
+
+  int get newMembersToday =>
+      _dashInt('new_members_today') ??
+      members
+          .where((u) => u.joinedAt != null && dateOnly(u.joinedAt!) == today())
+          .length;
+
+  List<AppUser> get expiringMembers {
+    final ex = _dash?['expiring_members'];
+    if (ex is List) {
+      return [
+        for (final j in ex)
+          if (userById('${(j as Map)['id']}') case final u?) u,
+      ];
+    }
+    return members.where((u) => statusOf(u) == MemberStatus.expiring).toList();
+  }
+
+  /// Sisa hari paket; untuk member server diambil dari dashboard.
+  int remainingDaysOf(String id) {
+    final ex = _dash?['expiring_members'];
+    if (ex is List) {
+      for (final j in ex) {
+        if ('${(j as Map)['id']}' == id) return (j['remaining_days'] as num).toInt();
+      }
+    }
+    return membershipOf(id)?.remainingDays ?? 0;
+  }
 
   int get visitsToday =>
+      _dashInt('visits_today') ??
       _allCheckIns.where((c) => dateOnly(c.at) == today()).length;
 
   int get visitsYesterday {
+    final srv = _dashInt('visits_yesterday');
+    if (srv != null) return srv;
     final y = today().subtract(const Duration(days: 1));
     return _allCheckIns.where((c) => dateOnly(c.at) == y).length;
   }
@@ -1178,18 +1391,20 @@ class AppState extends ChangeNotifier {
       )
       .fold(0, (a, t) => a + t.amount);
 
-  int get revenue30 => revenueBetween(
+  int get revenue30 => _dashInt('revenue_30') ?? revenueBetween(
     today().subtract(const Duration(days: 29)),
     today().add(const Duration(days: 1)),
   );
 
-  int get revenuePrev30 => revenueBetween(
+  int get revenuePrev30 => _dashInt('revenue_prev_30') ?? revenueBetween(
     today().subtract(const Duration(days: 59)),
     today().subtract(const Duration(days: 29)),
   );
 
   /// Rata-rata kunjungan per jam (14 hari terakhir), bucket 2 jam: 6..20.
   List<int> get hourlyBuckets {
+    final srv = _dash?['hourly_buckets'];
+    if (srv is List) return [for (final v in srv) (v as num).toInt()];
     final from = today().subtract(const Duration(days: 13));
     final out = List.filled(8, 0);
     for (final c in _allCheckIns) {
@@ -1205,17 +1420,23 @@ class AppState extends ChangeNotifier {
     return List.generate(6, (i) => DateTime(n.year, n.month - i, 1));
   }
 
-  int visitsInMonth(DateTime m) => _allCheckIns
-      .where((c) => c.at.year == m.year && c.at.month == m.month)
-      .length;
+  int visitsInMonth(DateTime m) =>
+      _srvVisitsByMonth[_ym(m)] ??
+      _allCheckIns
+          .where((c) => c.at.year == m.year && c.at.month == m.month)
+          .length;
 
-  int revenueInMonth(DateTime m) => revenueBetween(
-    DateTime(m.year, m.month, 1),
-    DateTime(m.year, m.month + 1, 1),
-  );
+  int revenueInMonth(DateTime m) =>
+      _srvRevenueByMonth[_ym(m)] ??
+      revenueBetween(
+        DateTime(m.year, m.month, 1),
+        DateTime(m.year, m.month + 1, 1),
+      );
 
   /// 4 kolom: tgl 1-7, 8-14, 15-21, 22-akhir.
   List<int> weeklyVisits(DateTime m) {
+    final srv = _srvWeekly[_ym(m)];
+    if (srv != null) return srv;
     final out = List.filled(4, 0);
     for (final c in _allCheckIns) {
       if (c.at.year != m.year || c.at.month != m.month) continue;
@@ -1226,6 +1447,7 @@ class AppState extends ChangeNotifier {
 
   /// Member aktif yang sudah [days] hari atau lebih tidak datang.
   List<({AppUser user, int days})> inactiveMembers({int days = 30}) {
+    if (days == 30 && _srvInactive != null) return _srvInactive!;
     final out = <({AppUser user, int days})>[];
     for (final u in members) {
       final s = statusOf(u);
@@ -1263,7 +1485,22 @@ class AppState extends ChangeNotifier {
   }
 
   // API: POST /admin/checkins
-  String? adminCheckIn(AppUser u, {String method = 'Check-in wajah'}) {
+  /// API: POST /admin/checkins (member server); member contoh dicatat lokal.
+  /// Server yang memeriksa paket aktif, blokir, dan jeda 2 menit; pesan penolakannya dikembalikan apa adanya.
+  Future<String?> adminCheckIn(AppUser u, {String method = 'Check-in wajah'}) async {
+    if (_serverStatus.containsKey(u.id)) {
+      try {
+        await api.post('/admin/checkins', {
+          'user_id': int.tryParse(u.id) ?? u.id,
+          'method': method == 'Check-in wajah' ? 'face' : 'manual',
+        });
+      } on ApiException catch (e) {
+        return e.message;
+      }
+      _serverLastVisit[u.id] = DateTime.now();
+      await Future.wait([loadMemberDetail(u.id), loadDashboard(), loadLogs()]);
+      return null;
+    }
     final why = entryDeniedReason(u);
     if (why != null) return why;
     final last = lastVisitOf(u.id);
@@ -1284,11 +1521,23 @@ class AppState extends ChangeNotifier {
 
   // ----------------------------------------------------------- blokir
   // API: POST /admin/members/:id/block
-  String? blockMember(String id, String reason) {
+  /// API: POST /admin/members/{id}/block (member server); member contoh diproses lokal.
+  Future<String?> blockMember(String id, String reason) async {
     final u = userById(id);
     if (u == null) return 'Member tidak ditemukan';
     if (u.blocked) return 'Member sudah diblokir';
     if (reason.trim().isEmpty) return 'Alasan pemblokiran wajib diisi';
+    if (_serverStatus.containsKey(id)) {
+      try {
+        final res = await api
+            .post('/admin/members/$id/block', {'reason': reason.trim()});
+        _applyServerRow(u, res);
+        await loadBlocks();
+        return null;
+      } on ApiException catch (e) {
+        return e.message;
+      }
+    }
     u.blocked = true;
     blocks.add(
       BlockRecord(
@@ -1303,11 +1552,62 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
+  /// Terapkan balasan baris member dari server (status dan tanda blokir).
+  void _applyServerRow(AppUser u, Map<String, dynamic> row) {
+    u.blocked = row['is_blocked'] == true;
+    _serverStatus[u.id] = MemberStatus.values.firstWhere(
+      (e) => e.name == row['status'],
+      orElse: () => MemberStatus.none,
+    );
+  }
+
+  /// API: GET /admin/blocks. Mengganti catatan blokir member server dengan data server.
+  Future<void> loadBlocks() async {
+    if (!isAdmin) return;
+    try {
+      final res = await api.get('/admin/blocks');
+      DateTime? d(Object? v) => DateTime.tryParse('${v ?? ''}')?.toLocal();
+      BlockRecord rec(Map<String, dynamic> j) => BlockRecord(
+            userId: '${j['user_id']}',
+            reason: '${j['reason'] ?? ''}',
+            by: '${j['blocked_by'] ?? '-'}',
+            at: d(j['blocked_at']) ?? DateTime.now(),
+          )
+            ..active = j['active'] == true
+            ..unblockNote = j['unblock_note'] as String?
+            ..unblockAt = d(j['unblocked_at']);
+      final fresh = [
+        for (final k in ['active', 'reopened'])
+          for (final j in (res[k] as List).cast<Map<String, dynamic>>()) rec(j),
+      ]..sort((a, b) => a.at.compareTo(b.at));
+      blocks.removeWhere((b) => _serverStatus.containsKey(b.userId));
+      blocks.addAll(fresh);
+      membersError = null;
+    } on ApiException catch (e) {
+      membersError = e.message;
+    } catch (_) {
+      membersError = 'Gagal memuat daftar blokir';
+    }
+    notifyListeners();
+  }
+
   // API: POST /admin/members/:id/unblock
-  String? unblockMember(String id, String note) {
+  Future<String?> unblockMember(String id, String note) async {
     final u = userById(id);
     final b = activeBlockOf(id);
-    if (u == null || b == null) return 'Member tidak sedang diblokir';
+    if (u == null) return 'Member tidak ditemukan';
+    if (_serverStatus.containsKey(id)) {
+      try {
+        final res = await api
+            .post('/admin/members/$id/unblock', {'note': note.trim()});
+        _applyServerRow(u, res);
+        await loadBlocks();
+        return null;
+      } on ApiException catch (e) {
+        return e.message;
+      }
+    }
+    if (b == null) return 'Member tidak sedang diblokir';
     u.blocked = false;
     b.active = false;
     b.unblockNote = note.trim().isEmpty ? null : note.trim();
@@ -1322,11 +1622,23 @@ class AppState extends ChangeNotifier {
       freezeRequests.where((r) => r.status == status).toList();
 
   // API: POST /admin/freeze-requests/:id/decision
-  String? decideFreezeRequest(String id, bool approve) {
+  /// API: POST /admin/freeze-requests/{id}/decision (permintaan server); contoh lokal diproses lokal.
+  Future<String?> decideFreezeRequest(String id, bool approve) async {
     if (!isAdmin) return 'Hanya admin yang dapat memproses permintaan';
     final r = freezeRequests.where((e) => e.id == id).firstOrNull;
     if (r == null) return 'Permintaan tidak ditemukan';
     if (r.status != 'Menunggu') return 'Permintaan sudah diproses';
+    if (_serverStatus.containsKey(r.userId)) {
+      try {
+        await api.post(
+            '/admin/freeze-requests/$id/decision', {'approve': approve});
+        await loadFreezeRequests();
+        await loadMemberDetail(r.userId); // status dan paket member ikut berubah
+        return null;
+      } on ApiException catch (e) {
+        return e.message;
+      }
+    }
     final u = userById(r.userId);
     if (approve) {
       final err = switch (r.type) {
@@ -1353,39 +1665,104 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
+  /// API: GET /admin/freeze-requests. Mengganti permintaan member server dengan data server.
+  Future<void> loadFreezeRequests() async {
+    if (!isAdmin) return;
+    try {
+      final res = await api.get('/admin/freeze-requests');
+      DateTime? d(Object? v) => DateTime.tryParse('${v ?? ''}');
+      const labels = {
+        'pending': 'Menunggu',
+        'approved': 'Disetujui',
+        'rejected': 'Ditolak',
+      };
+      final fresh = <FreezeRequest>[];
+      for (final j in (res['items'] as List).cast<Map<String, dynamic>>()) {
+        final user = j['user'];
+        if (user is! Map<String, dynamic>) continue;
+        fresh.add(FreezeRequest(
+          id: '${j['id']}',
+          userId: '${user['id']}',
+          type: j['type'] == 'unfreeze'
+              ? FreezeRequestType.unfreeze
+              : FreezeRequestType.freeze,
+          reason: '${j['reason'] ?? ''}',
+          since: d(j['since']) ?? today(),
+          requestedAt: d(j['requested_at'])?.toLocal() ?? DateTime.now(),
+          days: (j['days'] as num?)?.toInt() ?? 0,
+        )..status = labels['${j['status']}'] ?? 'Menunggu');
+      }
+      fresh.sort((a, b) => a.requestedAt.compareTo(b.requestedAt));
+      freezeRequests.removeWhere((r) => _serverStatus.containsKey(r.userId));
+      freezeRequests.addAll(fresh);
+      membersError = null;
+    } on ApiException catch (e) {
+      membersError = e.message;
+    } catch (_) {
+      membersError = 'Gagal memuat permintaan freeze';
+    }
+    notifyListeners();
+  }
+
   // -------------------------------------------------------------- paket
   List<PlanOption> get activePlans => plans.where((p) => p.enabled).toList();
 
-  // API: PUT /admin/plans/:id
-  String? updatePlanPrice(String id, int price) {
-    if (price < 50000) return 'Harga minimal Rp 50.000';
-    final i = plans.indexWhere((p) => p.id == id);
-    if (i < 0) return 'Paket tidak ditemukan';
-    final old = plans[i].price;
-    if (old == price) return 'Harga baru sama dengan harga sekarang';
-    plans[i] = plans[i].copyWith(price: price);
-    _log(
-      'price',
-      'Admin mengubah harga paket',
-      '${plans[i].name}: Rp $old → Rp $price',
-    );
+  /// API: GET /admin/plans. Mengganti daftar paket dengan data server.
+  Future<void> loadPlans() async {
+    if (!isAdmin) return;
+    try {
+      final res = await api.get('/admin/plans');
+      final items = (res['items'] as List).cast<Map<String, dynamic>>();
+      _planServerIds.clear();
+      plans
+        ..clear()
+        ..addAll([
+          for (final j in items)
+            PlanOption(
+              '${j['code']}',
+              '${j['name']}',
+              (j['days'] as num).toInt(),
+              (j['price'] as num).toInt(),
+              originalPrice: (j['original_price'] as num?)?.toInt(),
+              enabled: j['is_enabled'] == true,
+            ),
+        ]);
+      for (final j in items) {
+        _planServerIds['${j['code']}'] = '${j['id']}';
+      }
+      membersError = null;
+    } on ApiException catch (e) {
+      membersError = e.message;
+    } catch (_) {
+      membersError = 'Gagal memuat daftar paket';
+    }
     notifyListeners();
+  }
+
+  /// API: PUT /admin/plans/{id}
+  Future<String?> updatePlanPrice(String id, int price) async {
+    if (price < 50000) return 'Harga minimal Rp 50.000';
+    final sid = _planServerIds[id];
+    if (sid == null) return _notLoaded;
+    try {
+      await api.put('/admin/plans/$sid', {'price': price});
+    } on ApiException catch (e) {
+      return e.message;
+    }
+    await loadPlans();
     return null;
   }
 
-  String? setPlanEnabled(String id, bool on) {
-    final i = plans.indexWhere((p) => p.id == id);
-    if (i < 0) return 'Paket tidak ditemukan';
-    if (!on && activePlans.length <= 1 && plans[i].enabled) {
-      return 'Minimal satu paket harus aktif';
+  /// API: PATCH /admin/plans/{id}/enabled
+  Future<String?> setPlanEnabled(String id, bool on) async {
+    final sid = _planServerIds[id];
+    if (sid == null) return _notLoaded;
+    try {
+      await api.patch('/admin/plans/$sid/enabled', {'enabled': on});
+    } on ApiException catch (e) {
+      return e.message;
     }
-    plans[i] = plans[i].copyWith(enabled: on);
-    _log(
-      'price',
-      on ? 'Admin mengaktifkan paket' : 'Admin menonaktifkan paket',
-      plans[i].name,
-    );
-    notifyListeners();
+    await loadPlans();
     return null;
   }
 
@@ -1418,38 +1795,91 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
-  // API: POST /admin/promos
-  String? addPromo(Promo p) {
+  /// API: GET /admin/promos. Mengganti daftar promo dengan data server.
+  Future<void> loadPromos() async {
+    if (!isAdmin) return;
+    try {
+      final res = await api.get('/admin/promos');
+      DateTime day(Object? v) => DateTime.tryParse('${v ?? ''}') ?? today();
+      final items = (res['items'] as List).cast<Map<String, dynamic>>();
+      promos
+        ..clear()
+        ..addAll([
+          for (final j in items)
+            Promo(
+              id: '${j['id']}',
+              name: '${j['name']}',
+              type: j['type'] == 'nominal' ? PromoType.nominal : PromoType.percent,
+              value: (j['value'] as num).toInt(),
+              quota: (j['quota'] as num).toInt(),
+              planIds: {for (final c in (j['plan_codes'] as List)) '$c'},
+              renewalOnly: j['renewal_only'] == true,
+              start: day(j['starts_on']),
+              end: day(j['ends_on']),
+            )
+              ..used = (j['used'] as num?)?.toInt() ?? 0
+              ..enabled = j['is_enabled'] == true
+              ..endedManually = j['ended_manually'] == true,
+        ]);
+      _promosLoaded = true;
+      membersError = null;
+    } on ApiException catch (e) {
+      membersError = e.message;
+    } catch (_) {
+      membersError = 'Gagal memuat daftar promo';
+    }
+    notifyListeners();
+  }
+
+  Map<String, dynamic> _promoBody(Promo p) {
+    String ymd(DateTime d) =>
+        '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    return {
+      'name': p.name.trim(),
+      'type': p.type == PromoType.percent ? 'percent' : 'nominal',
+      'value': p.value,
+      'quota': p.quota,
+      'plan_codes': p.planIds.toList(),
+      'renewal_only': p.renewalOnly,
+      'starts_on': ymd(p.start),
+      'ends_on': ymd(p.end),
+    };
+  }
+
+  /// Panggil API promo lalu muat ulang daftar (juga memulihkan data bila server menolak).
+  Future<String?> _promoCall(Future<Map<String, dynamic>> Function() call) async {
+    if (!_promosLoaded) return _notLoaded;
+    String? err;
+    try {
+      await call();
+    } on ApiException catch (e) {
+      err = e.message;
+    }
+    await loadPromos();
+    return err;
+  }
+
+  /// API: POST /admin/promos
+  Future<String?> addPromo(Promo p) async {
     final err = validatePromo(p);
     if (err != null) return err;
-    promos.add(p);
-    _log('promo', 'Admin membuat promo', p.name);
-    notifyListeners();
-    return null;
+    return _promoCall(() => api.post('/admin/promos', _promoBody(p)));
   }
 
-  String? updatePromo(Promo p) {
+  /// API: PUT /admin/promos/{id}
+  Future<String?> updatePromo(Promo p) async {
     final err = validatePromo(p);
     if (err != null) return err;
-    _log('promo', 'Admin mengubah promo', p.name);
-    notifyListeners();
-    return null;
+    return _promoCall(() => api.put('/admin/promos/${p.id}', _promoBody(p)));
   }
 
-  void endPromo(String id) {
-    final p = promos.where((e) => e.id == id).firstOrNull;
-    if (p == null) return;
-    p.endedManually = true;
-    _log('promo', 'Admin mengakhiri promo', p.name);
-    notifyListeners();
-  }
+  /// API: POST /admin/promos/{id}/end
+  Future<String?> endPromo(String id) =>
+      _promoCall(() => api.post('/admin/promos/$id/end'));
 
-  void setPromoEnabled(String id, bool on) {
-    final p = promos.where((e) => e.id == id).firstOrNull;
-    if (p == null) return;
-    p.enabled = on;
-    notifyListeners();
-  }
+  /// API: PATCH /admin/promos/{id}/enabled
+  Future<String?> setPromoEnabled(String id, bool on) =>
+      _promoCall(() => api.patch('/admin/promos/$id/enabled', {'enabled': on}));
 
   String newPromoId() => 'p${DateTime.now().microsecondsSinceEpoch}';
 
@@ -1484,47 +1914,194 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
+  /// API: GET /admin/dashboard.
+  Future<void> loadDashboard() async {
+    if (!isAdmin) return;
+    try {
+      _dash = await api.get('/admin/dashboard');
+      membersError = null;
+    } on ApiException catch (e) {
+      membersError = e.message;
+    } catch (_) {
+      membersError = 'Gagal memuat dashboard';
+    }
+    notifyListeners();
+  }
+
+  /// API: GET /admin/reports?month=YYYY-MM (bulan sebelumnya ikut terisi dari balasan).
+  Future<void> loadReport(DateTime m) async {
+    if (!isAdmin) return;
+    try {
+      final res = await api.get('/admin/reports?month=${_ym(m)}&inactive_days=30');
+      final k = _ym(m);
+      final pk = _ym(DateTime(m.year, m.month - 1, 1));
+      _srvVisitsByMonth[k] = (res['visits'] as num).toInt();
+      _srvVisitsByMonth[pk] = (res['visits_prev_month'] as num).toInt();
+      _srvRevenueByMonth[k] = (res['revenue'] as num).toInt();
+      _srvRevenueByMonth[pk] = (res['revenue_prev_month'] as num).toInt();
+      _srvWeekly[k] = [for (final v in res['weekly_visits'] as List) (v as num).toInt()];
+      _srvInactive = [
+        for (final j in (res['inactive_members'] as List).cast<Map<String, dynamic>>())
+          if (userById('${j['id']}') case final u?)
+            (user: u, days: (j['days'] as num).toInt()),
+      ];
+      membersError = null;
+    } on ApiException catch (e) {
+      membersError = e.message;
+    } catch (_) {
+      membersError = 'Gagal memuat laporan';
+    }
+    notifyListeners();
+  }
+
+  /// API: GET /admin/logs. Mengganti log aktivitas dengan data server.
+  Future<void> loadLogs() async {
+    if (!isAdmin) return;
+    try {
+      final res = await api.get('/admin/logs?limit=200');
+      final items = (res['items'] as List).cast<Map<String, dynamic>>();
+      logs
+        ..clear()
+        ..addAll([
+          for (final j in items)
+            LogEntry(
+              '${j['kind']}',
+              '${j['text']}',
+              DateTime.tryParse('${j['at'] ?? ''}')?.toLocal() ?? DateTime.now(),
+              '${j['detail'] ?? ''}',
+            ),
+        ]);
+      membersError = null;
+    } on ApiException catch (e) {
+      membersError = e.message;
+    } catch (_) {
+      membersError = 'Gagal memuat log aktivitas';
+    }
+    notifyListeners();
+  }
+
+  /// API: GET /admin/transactions (200 pembayaran terbaru).
+  Future<void> loadTransactions() async {
+    if (!isAdmin) return;
+    try {
+      final res = await api.get('/admin/transactions?limit=200');
+      DateTime? d(Object? v) => DateTime.tryParse('${v ?? ''}');
+      int n(Object? v) => (v as num?)?.toInt() ?? 0;
+      _serverTxns = [
+        for (final t in (res['items'] as List).cast<Map<String, dynamic>>())
+          Txn(
+            id: '${t['code']}',
+            planName: '${t['plan_name'] ?? ''}',
+            method: '${t['method'] ?? ''}',
+            amount: n(t['amount']),
+            at: d(t['paid_at'])?.toLocal() ?? DateTime.now(),
+            memberName: '${t['member_name'] ?? ''}',
+            memberId: '${t['member_code'] ?? ''}',
+            basePrice: n(t['base_price']),
+            discount: n(t['discount']),
+            promoLabel: t['promo_label'] as String?,
+            periodStart: d(t['period_start']),
+            periodEnd: d(t['period_end']),
+            planDays: n(t['plan_days']),
+          ),
+      ];
+      membersError = null;
+    } on ApiException catch (e) {
+      membersError = e.message;
+    } catch (_) {
+      membersError = 'Gagal memuat transaksi';
+    }
+    notifyListeners();
+  }
+
+  /// API: GET /admin/announcements. Mengganti daftar informasi dengan data server.
+  /// shortcut: draft tidak punya tanggal terbit di server, jadi memakai waktu muat; tambahkan created_at di API kalau urutan draft penting.
+  Future<void> loadAnnouncements() async {
+    if (!isAdmin) return;
+    try {
+      final res = await api.get('/admin/announcements');
+      DateTime? d(Object? v) => DateTime.tryParse('${v ?? ''}');
+      final items = (res['items'] as List).cast<Map<String, dynamic>>();
+      announcements
+        ..clear()
+        ..addAll([
+          for (final j in items)
+            Announcement(
+              '${j['category']}',
+              '${j['title']}',
+              (j['views'] as num?)?.toInt() ?? 0,
+              d(j['published_at'])?.toLocal() ?? DateTime.now(),
+              id: '${j['id']}',
+              body: '${j['body'] ?? ''}',
+              targetUserId: j['target_user_id']?.toString(),
+              isBanner: j['is_banner'] == true,
+              validUntil: d(j['valid_until']),
+              status: InfoStatus.values.firstWhere(
+                (e) => e.name == j['status'],
+                orElse: () => InfoStatus.draft,
+              ),
+            ),
+        ]);
+      _announcementsLoaded = true;
+      membersError = null;
+    } on ApiException catch (e) {
+      membersError = e.message;
+    } catch (_) {
+      membersError = 'Gagal memuat daftar informasi';
+    }
+    notifyListeners();
+  }
+
+  String _ymd(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  /// Panggil API informasi lalu muat ulang daftar (juga memulihkan data bila server menolak).
+  Future<String?> _announcementCall(
+      Future<Map<String, dynamic>> Function() call) async {
+    if (!_announcementsLoaded) return _notLoaded;
+    String? err;
+    try {
+      await call();
+    } on ApiException catch (e) {
+      err = e.message;
+    }
+    await loadAnnouncements();
+    return err;
+  }
+
   /// Menyimpan informasi baru atau memperbarui yang sudah ada (id sama).
-  // API: POST /admin/announcements, PUT /admin/announcements/:id
-  String? saveAnnouncement(Announcement draft) {
+  /// API: POST /admin/announcements, PUT /admin/announcements/{id}
+  Future<String?> saveAnnouncement(Announcement draft) async {
     final err = validateAnnouncement(draft);
     if (err != null) return err;
-    final i = announcements.indexWhere((e) => e.id == draft.id);
-    final isNew = i < 0;
-    if (isNew) {
-      announcements.add(draft);
-    } else {
-      announcements[i].assign(draft);
-    }
-    final target = draft.targetUserId == null
-        ? 'semua member'
-        : (userById(draft.targetUserId!)?.name ?? 'member');
-    _log(
-      'info',
-      isNew ? 'Admin membuat informasi' : 'Admin mengubah informasi',
-      '${draft.title} · $target',
-    );
-    notifyListeners();
-    return null;
+    final isNew = !announcements.any((e) => e.id == draft.id);
+    final published = draft.status == InfoStatus.published;
+    final body = <String, dynamic>{
+      'category': draft.category,
+      'title': draft.title.trim(),
+      'body': draft.body.trim(),
+      'target_user_id': draft.targetUserId == null
+          ? null
+          : int.tryParse(draft.targetUserId!),
+      'is_banner': draft.isBanner,
+      'valid_until':
+          draft.validUntil == null ? null : _ymd(draft.validUntil!),
+      if (published) 'publish_at': draft.at.toUtc().toIso8601String(),
+      'status': published ? 'published' : 'draft',
+    };
+    return _announcementCall(() => isNew
+        ? api.post('/admin/announcements', body)
+        : api.put('/admin/announcements/${draft.id}', body));
   }
 
-  // API: PATCH /admin/announcements/:id
-  void setAnnouncementArchived(String id, bool archived) {
-    final a = announcements.where((e) => e.id == id).firstOrNull;
-    if (a == null) return;
-    a.status = archived ? InfoStatus.archived : InfoStatus.published;
-    _log('info', archived ? 'Admin mengarsipkan informasi' : 'Admin menampilkan kembali informasi', a.title);
-    notifyListeners();
-  }
+  /// API: PATCH /admin/announcements/{id}/archive
+  Future<String?> setAnnouncementArchived(String id, bool archived) =>
+      _announcementCall(() => api
+          .patch('/admin/announcements/$id/archive', {'archived': archived}));
 
-  // API: DELETE /admin/announcements/:id
-  void deleteAnnouncement(String id) {
-    final a = announcements.where((e) => e.id == id).firstOrNull;
-    if (a == null) return;
-    announcements.remove(a);
-    _log('info', 'Admin menghapus informasi', a.title);
-    notifyListeners();
-  }
+  /// API: DELETE /admin/announcements/{id}
+  Future<String?> deleteAnnouncement(String id) =>
+      _announcementCall(() => api.delete('/admin/announcements/$id'));
 
   /// Dipanggil saat member membuka detail informasi.
   // API: POST /announcements/:id/view

@@ -14,10 +14,7 @@ Future<void> main() async {
   final appState = AppState();
   await appState.restoreSession();
   runApp(
-    ChangeNotifierProvider.value(
-      value: appState,
-      child: const GymkuApp(),
-    ),
+    ChangeNotifierProvider.value(value: appState, child: const GymkuApp()),
   );
 }
 

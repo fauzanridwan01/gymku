@@ -179,12 +179,16 @@ class PillField extends StatefulWidget {
     this.obscure = false,
     this.keyboard,
     this.onChanged,
+    this.onSubmitted,
+    this.textInputAction,
   });
   final TextEditingController controller;
   final String hint;
   final bool obscure;
   final TextInputType? keyboard;
   final ValueChanged<String>? onChanged;
+  final ValueChanged<String>? onSubmitted; // dipanggil saat Enter ditekan
+  final TextInputAction? textInputAction; // next = pindah kolom, done = selesai
 
   @override
   State<PillField> createState() => _PillFieldState();
@@ -200,6 +204,8 @@ class _PillFieldState extends State<PillField> {
       obscureText: _hidden,
       keyboardType: widget.keyboard,
       onChanged: widget.onChanged,
+      onSubmitted: widget.onSubmitted,
+      textInputAction: widget.textInputAction,
       textAlign: TextAlign.center,
       style: AppText.label(18),
       decoration: InputDecoration(

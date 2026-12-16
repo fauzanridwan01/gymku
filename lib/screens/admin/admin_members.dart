@@ -20,6 +20,13 @@ class _AdminMemberListScreenState extends State<AdminMemberListScreen> {
   MemberStatus? _filter;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback(
+        (_) => context.read<AppState>().loadAdminMembers());
+  }
+
+  @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     final all = app.members;
@@ -63,7 +70,8 @@ class _AdminMemberListScreenState extends State<AdminMemberListScreen> {
           Expanded(
             child: list.isEmpty
                 ? Center(
-                    child: Text('Member tidak ditemukan',
+                    child: Text(app.membersError ?? 'Member tidak ditemukan',
+                        textAlign: TextAlign.center,
                         style: AppText.body(13, color: AppColors.muted)))
                 : ListView(
                     padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
@@ -138,9 +146,23 @@ class _MemberRow extends StatelessWidget {
 }
 
 // =========================================================== Detail member
-class AdminMemberDetailScreen extends StatelessWidget {
+class AdminMemberDetailScreen extends StatefulWidget {
   const AdminMemberDetailScreen({super.key, required this.userId});
   final String userId;
+
+  @override
+  State<AdminMemberDetailScreen> createState() => _AdminMemberDetailScreenState();
+}
+
+class _AdminMemberDetailScreenState extends State<AdminMemberDetailScreen> {
+  String get userId => widget.userId;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback(
+        (_) => context.read<AppState>().loadMemberDetail(userId));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -181,6 +203,12 @@ class AdminMemberDetailScreen extends StatelessWidget {
             child: ListView(
               padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
               children: [
+                if (app.detailError != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Text(app.detailError!,
+                        style: AppText.body(12.5, color: AppColors.danger)),
+                  ),
                 Container(
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
@@ -297,10 +325,11 @@ class AdminMemberDetailScreen extends StatelessWidget {
                 const SizedBox(height: 10),
                 PrimaryButton('Catat kunjungan manual',
                     icon: Icons.how_to_reg_outlined,
-                    onPressed: () {
-                      final err = context
+                    onPressed: () async {
+                      final err = await context
                           .read<AppState>()
                           .adminCheckIn(u, method: 'Check-in manual');
+                      if (!context.mounted) return;
                       toast(context, err ?? 'Kunjungan ${u.name} tercatat (manual)');
                     }),
                 const SizedBox(height: 10),
@@ -510,10 +539,11 @@ class _AdminSearchScreenState extends State<AdminSearchScreen> {
               PrimaryButton('Catat kunjungan',
                   onPressed: selected == null
                       ? null
-                      : () {
-                          final err = context
+                      : () async {
+                          final err = await context
                               .read<AppState>()
                               .adminCheckIn(selected, method: 'Check-in manual');
+                          if (!context.mounted) return;
                           toast(context, err ?? 'Kunjungan ${selected.name} tercatat (manual)');
                           if (err == null) context.go('/admin/scan');
                         }),

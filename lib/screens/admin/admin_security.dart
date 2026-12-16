@@ -20,6 +20,13 @@ class _AdminSecurityScreenState extends State<AdminSecurityScreen> {
   String _q = '';
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => context.read<AppState>().loadBlocks());
+  }
+
+  @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     final pending = app.freezeRequestsBy('Menunggu').length;
@@ -285,6 +292,13 @@ class _FreezeRequestsViewState extends State<FreezeRequestsView> {
   String _status = 'Menunggu';
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback(
+        (_) => context.read<AppState>().loadFreezeRequests());
+  }
+
+  @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     final list = app.freezeRequestsBy(_status);
@@ -427,9 +441,10 @@ class _FreezeRequestsViewState extends State<FreezeRequestsView> {
                                     danger: true,
                                   );
                                   if (ok && context.mounted) {
-                                    final err = context
+                                    final err = await context
                                         .read<AppState>()
                                         .decideFreezeRequest(r.id, false);
+                                    if (!context.mounted) return;
                                     toast(
                                       context,
                                       err ?? 'Permintaan ${u.name} ditolak',
@@ -445,10 +460,11 @@ class _FreezeRequestsViewState extends State<FreezeRequestsView> {
                                     ? 'Setuju bekukan'
                                     : 'Setuju aktifkan',
                                 color: AppColors.tealDark,
-                                onPressed: () {
-                                  final err = context
+                                onPressed: () async {
+                                  final err = await context
                                       .read<AppState>()
                                       .decideFreezeRequest(r.id, true);
+                                  if (!context.mounted) return;
                                   toast(
                                     context,
                                     err ??

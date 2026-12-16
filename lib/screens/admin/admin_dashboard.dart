@@ -64,8 +64,23 @@ class LogRow extends StatelessWidget {
 }
 
 // ================================================================ Dashboard
-class AdminDashboardScreen extends StatelessWidget {
+class AdminDashboardScreen extends StatefulWidget {
   const AdminDashboardScreen({super.key});
+
+  @override
+  State<AdminDashboardScreen> createState() => _AdminDashboardScreenState();
+}
+
+class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final app = context.read<AppState>();
+      app.loadDashboard();
+      app.loadLogs();
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -535,7 +550,7 @@ class AdminDashboardScreen extends StatelessWidget {
                         style: AppText.body(14, weight: FontWeight.w700),
                       ),
                       subtitle: Text(
-                        'Sisa ${app.membershipOf(u.id)?.remainingDays ?? 0} hari · ${u.memberId}',
+                        'Sisa ${app.remainingDaysOf(u.id)} hari · ${u.memberId}',
                         style: AppText.body(12, color: AppColors.muted),
                       ),
                       onTap: () {
@@ -566,8 +581,20 @@ class AdminDashboardScreen extends StatelessWidget {
 }
 
 // ================================================================ Log penuh
-class AdminLogsScreen extends StatelessWidget {
+class AdminLogsScreen extends StatefulWidget {
   const AdminLogsScreen({super.key});
+  @override
+  State<AdminLogsScreen> createState() => _AdminLogsScreenState();
+}
+
+class _AdminLogsScreenState extends State<AdminLogsScreen> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => context.read<AppState>().loadLogs());
+  }
+
   @override
   Widget build(BuildContext context) {
     final logs = context.watch<AppState>().logs;
@@ -618,6 +645,16 @@ class _AdminReportsScreenState extends State<AdminReportsScreen> {
   int _monthIdx = 0;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final app = context.read<AppState>();
+      app.loadReport(app.reportMonths[0]);
+      app.loadTransactions();
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     final months = app.reportMonths;
@@ -658,7 +695,10 @@ class _AdminReportsScreenState extends State<AdminReportsScreen> {
         Align(
           alignment: Alignment.centerLeft,
           child: PopupMenuButton<int>(
-            onSelected: (i) => setState(() => _monthIdx = i),
+            onSelected: (i) {
+              setState(() => _monthIdx = i);
+              context.read<AppState>().loadReport(months[i]);
+            },
             itemBuilder: (_) => [
               for (var i = 0; i < months.length; i++)
                 PopupMenuItem(

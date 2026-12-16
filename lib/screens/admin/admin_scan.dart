@@ -55,9 +55,10 @@ class _AdminScanScreenState extends State<AdminScanScreen> {
         _found = null;
       });
 
-  void _allow() {
+  Future<void> _allow() async {
     final u = _found!;
-    final err = context.read<AppState>().adminCheckIn(u);
+    final err = await context.read<AppState>().adminCheckIn(u);
+    if (!mounted) return;
     toast(context, err ?? 'Silakan masuk, ${u.name}. Check-in tercatat.');
     if (err == null) _reset();
   }
