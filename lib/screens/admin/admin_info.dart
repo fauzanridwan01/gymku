@@ -38,6 +38,13 @@ class _AdminInfoSectionState extends State<AdminInfoSection> {
   static const _filters = ['Semua', 'Terbit', 'Terjadwal', 'Draft', 'Arsip'];
   String _filter = 'Semua';
 
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback(
+        (_) => context.read<AppState>().loadAnnouncements());
+  }
+
   bool _match(Announcement a) => switch (_filter) {
         'Terbit' => a.status == InfoStatus.published && !a.isScheduled,
         'Terjadwal' => a.isScheduled,
@@ -161,12 +168,17 @@ class _InfoAdminCard extends StatelessWidget {
           if (a.status != InfoStatus.draft) ...[
             const SizedBox(width: 8),
             TextButton(
-              onPressed: () {
-                context
+              onPressed: () async {
+                final err = await context
                     .read<AppState>()
                     .setAnnouncementArchived(a.id, !archived);
-                toast(context,
-                    archived ? 'Informasi ditampilkan lagi' : 'Informasi diarsipkan');
+                if (!context.mounted) return;
+                toast(
+                    context,
+                    err ??
+                        (archived
+                            ? 'Informasi ditampilkan lagi'
+                            : 'Informasi diarsipkan'));
               },
               child: Text(archived ? 'Tampilkan lagi' : 'Arsipkan'),
             ),
@@ -181,8 +193,9 @@ class _InfoAdminCard extends StatelessWidget {
                   confirmLabel: 'Ya, hapus',
                   danger: true);
               if (ok && context.mounted) {
-                context.read<AppState>().deleteAnnouncement(a.id);
-                toast(context, 'Informasi dihapus');
+                final err =
+                    await context.read<AppState>().deleteAnnouncement(a.id);
+                if (context.mounted) toast(context, err ?? 'Informasi dihapus');
               }
             },
             style: TextButton.styleFrom(foregroundColor: AppColors.danger),
@@ -330,7 +343,12 @@ class _InfoFormScreenState extends State<InfoFormScreen> {
       );
       if (!ok || !mounted) return;
     }
-    app.saveAnnouncement(draft);
+    final saveErr = await app.saveAnnouncement(draft);
+    if (!mounted) return;
+    if (saveErr != null) {
+      setState(() => _error = saveErr);
+      return;
+    }
     toast(
       context,
       !publishing

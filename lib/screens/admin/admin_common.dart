@@ -329,14 +329,14 @@ Future<void> showBlockSheet(BuildContext context, AppUser u) {
                   outlined: true, onPressed: () => Navigator.pop(ctx))),
           const SizedBox(width: 12),
           Expanded(
-            child: PrimaryButton('Ya, blokir', color: AppColors.danger, onPressed: () {
-              final err = ctx.read<AppState>().blockMember(u.id, ctrl.text);
+            child: PrimaryButton('Ya, blokir', color: AppColors.danger, onPressed: () async {
+              final err = await ctx.read<AppState>().blockMember(u.id, ctrl.text);
               if (err != null) {
-                setS(() => error = err);
+                if (ctx.mounted) setS(() => error = err);
                 return;
               }
-              Navigator.pop(ctx);
-              toast(context, '${u.name} diblokir');
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (context.mounted) toast(context, '${u.name} diblokir');
             }),
           ),
         ]),
@@ -421,10 +421,10 @@ Future<void> showUnblockSheet(BuildContext context, AppUser u) {
                 outlined: true, onPressed: () => Navigator.pop(ctx))),
         const SizedBox(width: 12),
         Expanded(
-          child: PrimaryButton('Ya, buka blokir', color: AppColors.teal, onPressed: () {
-            final err = ctx.read<AppState>().unblockMember(u.id, ctrl.text);
-            Navigator.pop(ctx);
-            toast(context, err ?? 'Blokir ${u.name} dibuka');
+          child: PrimaryButton('Ya, buka blokir', color: AppColors.teal, onPressed: () async {
+            final err = await ctx.read<AppState>().unblockMember(u.id, ctrl.text);
+            if (ctx.mounted) Navigator.pop(ctx);
+            if (context.mounted) toast(context, err ?? 'Blokir ${u.name} dibuka');
           }),
         ),
       ]),

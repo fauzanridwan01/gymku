@@ -301,9 +301,19 @@ class _LoginScreenState extends State<LoginScreen> {
       title: 'Welcome back',
       subtitle: 'Masuk untuk melanjutkan',
       children: [
-        PillField(controller: _name, hint: 'Nama'),
+        PillField(
+          controller: _name,
+          hint: 'Nama',
+          textInputAction: TextInputAction.next,
+        ),
         const SizedBox(height: 18),
-        PillField(controller: _pw, hint: 'Password', obscure: true),
+        PillField(
+          controller: _pw,
+          hint: 'Password',
+          obscure: true,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) => _submit(),
+        ),
         const SizedBox(height: 10),
         TextButton(
           onPressed: _showForgotPasswordHelp,
@@ -390,20 +400,32 @@ class _RegisterScreenState extends State<RegisterScreen> {
       title: 'Selamat datang',
       subtitle: 'Daftar untuk melanjutkan',
       children: [
-        PillField(controller: _name, hint: 'Nama'),
+        PillField(
+          controller: _name,
+          hint: 'Nama',
+          textInputAction: TextInputAction.next,
+        ),
         const SizedBox(height: 14),
         PillField(
           controller: _email,
           hint: 'Email',
           keyboard: TextInputType.emailAddress,
+          textInputAction: TextInputAction.next,
         ),
         const SizedBox(height: 14),
-        PillField(controller: _pw, hint: 'Password', obscure: true),
+        PillField(
+          controller: _pw,
+          hint: 'Password',
+          obscure: true,
+          textInputAction: TextInputAction.next,
+        ),
         const SizedBox(height: 14),
         PillField(
           controller: _confirm,
           hint: 'Konfirmasi password',
           obscure: true,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) => _submit(),
         ),
         const SizedBox(height: 26),
         PrimaryButton(_busy ? 'Memproses...' : 'Daftar', onPressed: _busy ? null : _submit),

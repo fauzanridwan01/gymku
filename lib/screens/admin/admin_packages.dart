@@ -24,6 +24,16 @@ class _AdminPackagesScreenState extends State<AdminPackagesScreen> {
   int _tab = 0;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final app = context.read<AppState>();
+      app.loadPlans();
+      app.loadPromos();
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     return ListView(
@@ -63,9 +73,9 @@ class _AdminPackagesScreenState extends State<AdminPackagesScreen> {
                     Switch(
                       value: p.enabled,
                       activeThumbColor: AppColors.tealDark,
-                      onChanged: (v) {
-                        final err = context.read<AppState>().setPlanEnabled(p.id, v);
-                        if (err != null) toast(context, err);
+                      onChanged: (v) async {
+                        final err = await context.read<AppState>().setPlanEnabled(p.id, v);
+                        if (err != null && context.mounted) toast(context, err);
                       },
                     ),
                   ]),
@@ -163,8 +173,8 @@ class _AdminPackagesScreenState extends State<AdminPackagesScreen> {
                           confirmLabel: 'Ya, akhiri',
                           danger: true);
                       if (ok && context.mounted) {
-                        context.read<AppState>().endPromo(p.id);
-                        toast(context, 'Promo diakhiri');
+                        final err = await context.read<AppState>().endPromo(p.id);
+                        if (context.mounted) toast(context, err ?? 'Promo diakhiri');
                       }
                     },
                     style: OutlinedButton.styleFrom(
@@ -214,7 +224,10 @@ class _AdminPackagesScreenState extends State<AdminPackagesScreen> {
                   Switch(
                     value: p.enabled,
                     activeThumbColor: AppColors.tealDark,
-                    onChanged: (v) => context.read<AppState>().setPromoEnabled(p.id, v),
+                    onChanged: (v) async {
+                      final err = await context.read<AppState>().setPromoEnabled(p.id, v);
+                      if (err != null && context.mounted) toast(context, err);
+                    },
                   ),
                 const Spacer(),
                 TextButton(
@@ -291,14 +304,14 @@ class _AdminPackagesScreenState extends State<AdminPackagesScreen> {
                 Expanded(child: PrimaryButton('Batal', outlined: true, onPressed: () => Navigator.pop(ctx))),
                 const SizedBox(width: 12),
                 Expanded(
-                  child: PrimaryButton('Simpan', onPressed: () {
-                    final err = ctx.read<AppState>().updatePlanPrice(p.id, v);
+                  child: PrimaryButton('Simpan', onPressed: () async {
+                    final err = await ctx.read<AppState>().updatePlanPrice(p.id, v);
                     if (err != null) {
-                      setS(() => error = err);
+                      if (ctx.mounted) setS(() => error = err);
                       return;
                     }
-                    Navigator.pop(ctx);
-                    toast(context, 'Harga ${p.name} diubah menjadi ${rupiah(v)}');
+                    if (ctx.mounted) Navigator.pop(ctx);
+                    if (context.mounted) toast(context, 'Harga ${p.name} diubah menjadi ${rupiah(v)}');
                   }),
                 ),
               ]),
@@ -350,7 +363,7 @@ class _PromoFormScreenState extends State<PromoFormScreen> {
     setState(() => start ? _start = d : _end = d);
   }
 
-  void _save() {
+  Future<void> _save() async {
     final app = context.read<AppState>();
     final e = widget.editing;
     // Validasi pada salinan dulu supaya data asli tidak berubah bila gagal.
@@ -370,19 +383,11 @@ class _PromoFormScreenState extends State<PromoFormScreen> {
       setState(() => _error = err);
       return;
     }
-    if (e == null) {
-      app.addPromo(draft);
-    } else {
-      e
-        ..name = draft.name
-        ..type = draft.type
-        ..value = draft.value
-        ..quota = draft.quota
-        ..planIds = draft.planIds
-        ..renewalOnly = draft.renewalOnly
-        ..start = draft.start
-        ..end = draft.end;
-      app.updatePromo(e);
+    final saveErr = await (e == null ? app.addPromo(draft) : app.updatePromo(draft));
+    if (!mounted) return;
+    if (saveErr != null) {
+      setState(() => _error = saveErr);
+      return;
     }
     toast(context, e == null ? 'Promo disimpan dan diaktifkan' : 'Promo diperbarui');
     context.pop();

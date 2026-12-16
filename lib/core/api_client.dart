@@ -62,6 +62,14 @@ class ApiClient {
   Future<Map<String, dynamic>> post(String path, [Map<String, dynamic>? body]) =>
       _send('POST', path, body);
 
+  Future<Map<String, dynamic>> put(String path, [Map<String, dynamic>? body]) =>
+      _send('PUT', path, body);
+
+  Future<Map<String, dynamic>> patch(String path, [Map<String, dynamic>? body]) =>
+      _send('PATCH', path, body);
+
+  Future<Map<String, dynamic>> delete(String path) => _send('DELETE', path);
+
   /// Keluar di server lalu hapus token lokal. Tidak pernah melempar error.
   Future<void> logout() async {
     final hadToken = hasToken;
@@ -87,9 +95,14 @@ class ApiClient {
 
     final http.Response res;
     try {
-      final req = method == 'GET'
-          ? http.get(uri, headers: headers)
-          : http.post(uri, headers: headers, body: jsonEncode(body ?? {}));
+      final payload = jsonEncode(body ?? {});
+      final req = switch (method) {
+        'GET' => http.get(uri, headers: headers),
+        'PUT' => http.put(uri, headers: headers, body: payload),
+        'PATCH' => http.patch(uri, headers: headers, body: payload),
+        'DELETE' => http.delete(uri, headers: headers),
+        _ => http.post(uri, headers: headers, body: payload),
+      };
       res = await req.timeout(_timeout);
     } on TimeoutException {
       throw ApiException('Server tidak merespons. Coba lagi sebentar lagi.');
